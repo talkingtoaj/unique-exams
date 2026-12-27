@@ -1,8 +1,15 @@
-from docx import Document
-import random
 import os
+import random
 import re
+from copy import deepcopy
 from typing import List
+
+from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.text.paragraph import Paragraph
+
 from .config import (
     ALTERNATIVE_TEXT,
     ALTERNATIVE_PATTERNS,
@@ -10,8 +17,6 @@ from .config import (
     END_ALTERNATIVE_PATTERNS,
 )
 from .token_hash import to_hash, from_hash
-
-PAGE_BREAK_TOKEN = "\n"
 
 
 def _matches_marker(text: str, literal_marker: str, regex_markers: List[str]) -> bool:
@@ -29,65 +34,51 @@ def is_end_alternatives(text: str) -> bool:
     return _matches_marker(text, END_ALTERNATIVES, END_ALTERNATIVE_PATTERNS)
 
 
-def load_in_template(filename)->dict:
-    """ loads in the content of the file to memory, takes note of the choices and where they begin and end, returns a dict with all the loaded content """
-    # Output format of dict `loaded_content`
-    # loaded_content['common'] : contains common paragraphs as a list.
-    # loaded_content['choices'] : a list of choice dicts
-    # choice_dict format:
-    # { 'after_paragraph':int # the paragraph index of 'common' which this choice comes after 
-    # 'alternatives': list # list of alternative content in format alternative_content
-    # }
-    # alternative_content format: A list of paragraphs
+def _marker_breaks(paragraph):
+    """Keep real page breaks on a marker without printing the marker itself."""
+    breaks = paragraph.xpath('.//w:br[@w:type="page"]')
+    if breaks:
+        p = OxmlElement("w:p")
+        run = p.add_r()
+        for br in breaks:
+            run.append(deepcopy(br))
+        return [p]
+    return []
 
-    template_doc = Document(filename)
-    loaded_content = {'common':[], 'choices':[]}
 
-    print(f"==Loading in {filename}==")
+def load_in_template(filename) -> dict:
+    """Group whole body elements so tables and paragraphs keep their order."""
+    document = Document(filename)
+    common = []
+    choices = []
+    alternatives = None
 
-    mode = 'common'
-    for i, paragraph in enumerate(template_doc.paragraphs):
-        print(f"{i}:{mode}:       {paragraph.text[:45]}")
-        if is_alternative_header(paragraph.text):
-            if mode == 'common':
-                # If we encounter a choice header while in common mode
-                alternatives = [] # start a new alternatives list
-                paragraph_index = len(loaded_content['common'])
-                print(f"Detected Start of choices")
-            else:
-                # we save the current alternative
-                alternatives.append(alternative_content)
-                print(f"Detected next alternative choice")
-            mode = 'choice'
-            alternative_content = [] # we are starting a new alternative
-            continue # we don't save the header
-        if mode == 'choice':
-            if is_end_alternatives(paragraph.text):
-                # save current alternative and exit choice mode
-                alternatives.append(alternative_content)
-                # exit choice mode
-                loaded_content['choices'].append({
-                    'after_paragraph': paragraph_index,
-                    'alternatives': alternatives
-                })
-                mode = 'common'
-                print(f"Detected end of choices")
-                if PAGE_BREAK_TOKEN in paragraph.text:
-                    # remove end alternatives text, keep only page break
-                    paragraph.text = PAGE_BREAK_TOKEN
-                    alternative_content.append(paragraph)
+    for block in document.element.body:
+        if block.tag == qn("w:sectPr"):
+            continue  # the document retains its own final section properties
 
-            else:
-                # add paragraph to current choice
-                alternative_content.append(paragraph)
-                print(f"Alternative text added")
+        # Only top-level paragraphs delimit groups, never text inside a table.
+        text = Paragraph(block, document).text if block.tag == qn("w:p") else ""
+        if is_alternative_header(text):
+            if alternatives is None:
+                alternatives = []
+            alternatives.append(_marker_breaks(block))
+        elif alternatives is not None and is_end_alternatives(text):
+            choices.append({
+                "after_paragraph": len(common),
+                "alternatives": alternatives,
+            })
+            alternatives = None
+            common.extend(_marker_breaks(block))
+        elif alternatives is not None:
+            alternatives[-1].append(block)
         else:
-            # add paragraph to common
-            loaded_content['common'].append(paragraph)
-            print(f"Common text added")
-    for choice in loaded_content['choices']:
-        print (f"After paragraph {choice['after_paragraph']} there are {len(choice['alternatives'])} alternatives")
-    return loaded_content
+            common.append(block)
+
+    if alternatives is not None:
+        raise ValueError("Missing end marker for the last group of alternatives")
+    return {"common": common, "choices": choices}
+
 
 def make_choices(content)->List[int]:
     """ takes the loaded content dict and randomly assigns choices for each section"""
@@ -97,130 +88,58 @@ def make_choices(content)->List[int]:
         choices.append(random_index)
     return choices
 
-def create_new_document(content:dict, choices:List[int], filename:str, original:str):
-    file_path = filename  # filename is already a full path
-    # Ensure the output directory exists
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    # we begin by deep copying the original document to move styles across
-    original_document = Document(original)
-    document = Document()
 
-    # The following are currently disabled as they are presently not working
-    # document.settings = original_document.settings
-    # document.part = original_document.part
-    # document.core_properties = original_document.core_properties
-    # add_tables(document, original_document) # Currently disabled, as it seems to add the tables to the top of document, not in their correct locations
-    # for section in original_document.sections:
-    #     document.add_section(section.start_type, section.continuous_section_break, section.orientation)     
-    for shaoe in original_document.inline_shapes:
-        document.add_picture(shaoe._inline.graphic.graphicData.pic.nvPicPr.cNvPr.get('name'), width=shaoe.width, height=shaoe.height)
+def _selected_blocks(content, choices):
+    """Yield all selected blocks, including adjacent groups and groups at EOF."""
+    if len(choices) != len(content["choices"]):
+        raise ValueError("Expected one selection per group of alternatives")
 
-    document.save(file_path)
+    common = content["common"]
+    start = 0
+    for group, index in zip(content["choices"], choices):
+        stop = group["after_paragraph"]
+        yield from common[start:stop]
+        if not 0 <= index < len(group["alternatives"]):
+            raise ValueError(f"Invalid alternative index: {index}")
+        yield from group["alternatives"][index]
+        start = stop
+    yield from common[start:]
 
-    # now we add the new content
-    document = Document(file_path)
-    choice_content = {}
-    for i, choice in enumerate(content['choices']):
-        after_paragraph = choice['after_paragraph']
-        alternative_index = choices[i]
 
-        try:
-            alternative_content = choice['alternatives'][alternative_index]
-        except:
-            raise Exception(f"Alternative {i} does not exist for {len(choice['alternatives'])} alternatives")
-        choice_content[after_paragraph] = alternative_content
+def _remove_unpaired_bookmarks(body):
+    # In the sample templates, some bookmarks start on a removed marker.
+    starts = {e.get(qn("w:id")): e for e in body.iter(qn("w:bookmarkStart"))}
+    ends = {e.get(qn("w:id")): e for e in body.iter(qn("w:bookmarkEnd"))}
+    for key in starts.keys() ^ ends.keys():
+        element = starts[key] if key in starts else ends[key]
+        element.getparent().remove(element)
 
-    for i, paragraph in enumerate(content['common']):
-        # we check if there is a choice to be inserted before adding this paragraph
-        if i in choice_content.keys():
-            # get the choice content
-            content = choice_content[i]
-            # add choice content instead of the next paragraph
-            for choice_paragraph in content:
-                add_paragraph(document, choice_paragraph)                
-        # add the common paragraph
-        add_paragraph(document, paragraph)
-    document.save(file_path)
-    print(f"Saved to {file_path}")
 
-def add_tables(target_document, original_document):
-    """ Adds tables from the original document to the target document"""
-    
-    for table in original_document.tables:
-        row_len = len(table.rows)
-        col_len = len(table.columns)
-        new_table = target_document.add_table(rows=row_len, cols=col_len, style=table.style)
-        for r in range(row_len):
-            for c in range(col_len):
-                try:
-                    original_cell_paragraph = table._rows[r].cells[c].paragraphs[0]
-                except IndexError:
-                    # cell is empty
-                    continue
-                new_table.rows[r].cells[c].add_paragraph(text=original_cell_paragraph.text, style=original_cell_paragraph.style)
+def create_new_document(content: dict, choices: List[int], filename: str, original: str):
+    """Use the template's styles, numbering and relationships for each exam."""
+    document = Document(original)
+    body = document.element.body
+    original_refs = set(body.xpath(".//@r:*"))
+    body.clear_content()
+    for block in _selected_blocks(content, choices):
+        # Never move nodes out of the template shared by successive exams.
+        body.insert_element_before(deepcopy(block), "w:sectPr")
+    _remove_unpaired_bookmarks(body)
 
-def add_style(target_document, target_paragraph, source_style):
-    # TODO: This doesn't seem to be working ...
-    try:
-        target_style = target_document.styles[source_style.name]
-    except KeyError:
-        # style does not exist, create it
-        new_style = target_document.styles.add_style(source_style.name, source_style.type)
-        # add attributes
-        new_style.font.name = style.font.name
-        new_style.font.size = style.font.size
-        new_style.font.bold = style.font.bold
-        new_style.font.italic = style.font.italic
-        new_style.font.underline = style.font.underline
-        new_style.font.color.rgb = style.font.color.rgb
-        new_style.paragraph_format.alignment = style.paragraph_format.alignment
-        new_style.paragraph_format.first_line_indent = style.paragraph_format.first_line_indent
-        new_style.paragraph_format.line_spacing = style.paragraph_format.line_spacing
-        new_style.paragraph_format.line_spacing_rule = style.paragraph_format.line_spacing_rule
-        new_style.paragraph_format.left_indent = style.paragraph_format.left_indent
-        new_style.paragraph_format.right_indent = style.paragraph_format.right_indent
-        new_style.paragraph_format.space_after = style.paragraph_format.space_after
-        new_style.paragraph_format.space_before = style.paragraph_format.space_before
-        new_style.paragraph_format.widow_control = style.paragraph_format.widow_control
-        new_style.base_style = style.base_style
-        new_style.hidden = style.hidden
-        new_style.locked = style.locked
-        new_style.quick_style = style.quick_style
-        new_style.semi_hidden = style.semi_hidden
-        new_style.style_id = style.style_id
-        new_style.style_type = style.style_type
-        new_style.next_style = style.next_style
-        new_style.parent_style = style.parent_style
-    target_paragraph.style = target_document.styles[source_style.name]    
+    # Do not package images or links used only by discarded alternatives.
+    for rel_id in original_refs - set(body.xpath(".//@r:*")):
+        if rel_id in document.part.rels:
+            document.part.drop_rel(rel_id)
 
-def add_paragraph(target_document, source_paragraph):
-    """ Attempt to copy all formatting over from the original paragraph to a new paragraph appended at the end of the target document """
-    print(f"Adding: {source_paragraph.text:40}")
-    new_paragraph = None
-    # copy runs across (text and formatting as it varies throughout the paragraph)
-    for run in source_paragraph.runs:
-        if run.text == PAGE_BREAK_TOKEN:
-            target_document.add_page_break()
-        else:
-            if new_paragraph is None:
-                new_paragraph = target_document.add_paragraph()
-            new_run = new_paragraph.add_run(run.text)
-            new_run.bold = run.bold
-            new_run.italic = run.italic
-            new_run.underline = run.underline
-            new_run.font.name = run.font.name
-            new_run.font.size = run.font.size
-            new_run.font.color.rgb = run.font.color.rgb
-    # copy paragraph formatting across
-    if new_paragraph is not None:
-        add_style(target_document, new_paragraph, source_paragraph.style)
-        format = new_paragraph.paragraph_format
-        source_f = source_paragraph.paragraph_format
-        for attribute in ["first_line_indent", "keep_together", "keep_with_next", "left_indent", 
-                        "line_spacing", "line_spacing_rule", "page_break_before", "right_indent", 
-                        "space_after", "space_before", "widow_control"]:
-            setattr(format, attribute, getattr(source_f, attribute))
-    return new_paragraph
+    # A preview of the original template can show unselected questions.
+    package_rels = document.part.package.rels
+    for rel_id, rel in list(package_rels.items()):
+        if rel.reltype == RT.THUMBNAIL:
+            del package_rels[rel_id]
+
+    os.makedirs(os.path.dirname(filename) or ".", exist_ok=True)
+    document.save(filename)
+
 
 if __name__ == '__main__':
     # new_exams = int(input("How many new exams do you want to generate? "))

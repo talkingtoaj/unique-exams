@@ -65,9 +65,18 @@ For automated workflows or scripting:
 
 Generated exams will be placed in the `output` folder
 
+### Template formatting
+
+Use top-level paragraphs for the question markers. Tables, list numbering and explicit
+page breaks are kept in place. A page break on the end marker applies to every choice.
+
+Start from a clean copy for each audience. Generated exams retain template content
+outside the main body, including headers, notes, comments and document properties.
+Review these before sharing student copies.
+
 ## Running the tests
 
-Currently there are no tests written.
+Run `uv run python -m unittest discover -s tests`. The tests create temporary Word templates and read back the generated exams.
 
 # Contributing
 
