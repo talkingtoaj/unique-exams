@@ -14,6 +14,12 @@ This program takes those templates, analyses the content, and generates however 
 
 Due to the randomness involved, templates can be reused in subsequent semesters without risk of students memorizing answers from past exams. In fact, students acquiring past exams from former students is encouraged as it helps motivate students to study a wider range of topics.
 
+Within a batch, each combination of alternatives is drawn at most once. For
+example, sections with two and three alternatives allow six versions. A larger
+request is rejected before any exams are written. Matching student and examiner
+templates share the same choices. Use distinct questions for the alternatives,
+since the generator compares their positions, not their wording.
+
 Please read TEMPLATE_DESIGN.md for details on the process of designing template exams.
 
 ## Getting started

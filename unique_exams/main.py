@@ -9,6 +9,7 @@ from .config import (
     END_ALTERNATIVES,
     END_ALTERNATIVE_PATTERNS,
 )
+from .selection import sample_choices
 from .token_hash import to_hash, from_hash
 
 PAGE_BREAK_TOKEN = "\n"
@@ -244,8 +245,11 @@ if __name__ == '__main__':
     for i in range(len(exam_structures)):
         if exam_structures[i] != exam_structures[0]:
             raise Exception("The structure of the exam versions are not the same. Please check the files")
-    for i in range(new_exams):
-        choices = make_choices(loaded_contents[0])
+    try:
+        versions = sample_choices(exam_structures[0], new_exams)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    for choices in versions:
         hash = to_hash(choices)
         reversed_from_hash = from_hash(hash)
         print (f"Choices: {choices} -> {hash} -> {reversed_from_hash}")

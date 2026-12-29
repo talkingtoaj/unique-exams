@@ -3,7 +3,8 @@ import os
 import tempfile
 import shutil
 from pathlib import Path
-from unique_exams.main import load_in_template, make_choices, create_new_document
+from unique_exams.main import load_in_template, create_new_document
+from unique_exams.selection import sample_choices
 from unique_exams.token_hash import to_hash, from_hash
 
 # Page configuration
@@ -71,8 +72,6 @@ if uploaded_files:
         try:
             # Create temporary directories
             temp_input_dir = tempfile.mkdtemp()
-            temp_output_dir = tempfile.mkdtemp()
-            st.session_state.temp_output_dir = temp_output_dir
 
             # Save uploaded files to temp input directory
             exam_paths = []
@@ -115,16 +114,25 @@ if uploaded_files:
                 for idx, num_alts in enumerate(exam_structures[0]):
                     st.write(f"  - Section {idx + 1}: {num_alts} alternatives")
 
+            # Check capacity before writing any files for this batch.
+            try:
+                versions = sample_choices(exam_structures[0], num_exams)
+            except ValueError as error:
+                shutil.rmtree(temp_input_dir)
+                st.session_state.generated_exams = []
+                st.error(str(error))
+                st.stop()
+
             # Generate exams
+            temp_output_dir = tempfile.mkdtemp()
+            st.session_state.temp_output_dir = temp_output_dir
             progress_bar = st.progress(0)
             status_text = st.empty()
             generated_exams = []
 
-            for i in range(num_exams):
+            for i, choices in enumerate(versions):
                 status_text.text(f"Generating exam {i + 1} of {num_exams}...")
 
-                # Make random choices
-                choices = make_choices(loaded_contents[0])
                 hash_code = to_hash(choices)
 
                 # Create documents for each template
